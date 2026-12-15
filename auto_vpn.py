@@ -1,6 +1,7 @@
 import os
 import random
 import re
+import shutil
 import string
 import time
 
@@ -75,7 +76,10 @@ def main() -> None:
         print(f"✅ Почта создана: {email}")
 
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=HEADLESS)
+            launch_kwargs: dict = {"headless": HEADLESS}
+            if os.getenv("CI") and (chrome_path := shutil.which("google-chrome")):
+                launch_kwargs["executable_path"] = chrome_path
+            browser = p.chromium.launch(**launch_kwargs)
             context = browser.new_context()
             page = context.new_page()
 
@@ -122,7 +126,10 @@ def main() -> None:
                 sub_link = sub_input.input_value()
 
                 assert sub_link, "Ссылка подписки пустая!"
-                print(f"✅ Ссылка получена: {sub_link}")
+                print("\n" + "=" * 40)
+                print("ССЫЛКА ПОДПИСКИ:")
+                print(sub_link)
+                print("=" * 40 + "\n")
 
                 if summary_path := os.getenv("GITHUB_STEP_SUMMARY"):
                     with open(summary_path, "a", encoding="utf-8") as f:
