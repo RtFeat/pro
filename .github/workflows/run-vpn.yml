@@ -1,0 +1,42 @@
+name: Run VPN Automation
+
+on:
+  workflow_dispatch:
+
+jobs:
+  run-vpn:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Install Playwright browsers
+        run: |
+          playwright install chromium
+          playwright install-deps chromium
+
+      - name: Run automation script
+        run: python auto_vpn.py
+        env:
+          HEADLESS: "true"
+
+      - name: Upload artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-artifacts
+          path: |
+            error_screenshot.png
+            *.log
+          if-no-files-found: ignore
