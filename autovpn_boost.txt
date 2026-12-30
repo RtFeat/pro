@@ -1,0 +1,196 @@
+import requests
+import random
+import string
+import time
+import re
+from playwright.sync_api import sync_playwright, expect, TimeoutError as PlaywrightTimeout
+
+# ====================== mail.tm ======================
+
+def get_temp_email(max_retries=3):
+    base_url = "https://api.mail.tm"
+    for attempt in range(max_retries):
+        try:
+            domains = requests.get(f"{base_url}/domains", timeout=10).json()
+            domain = domains["hydra:member"][0]["domain"]
+
+            local = "".join(random.choices(string.ascii_lowercase + string.digits, k=12))
+            address = f"{local}@{domain}"
+            password = "AutoPass123!"
+
+            r = requests.post(
+                f"{base_url}/accounts",
+                json={"address": address, "password": password},
+                timeout=10,
+            )
+            if r.status_code not in (200, 201):
+                raise RuntimeError(f"Create account failed: {r.status_code} {r.text}")
+
+            token_res = requests.post(
+                f"{base_url}/token",
+                json={"address": address, "password": password},
+                timeout=10,
+            ).json()
+            token = token_res["token"]
+            return address, token, base_url
+        except Exception as e:
+            print(f"[mail.tm] attempt {attempt+1} failed: {e}")
+            time.sleep(1.5)
+    raise RuntimeError("Не удалось создать временную почту")
+
+
+def wait_for_code(token: str, base_url: str, timeout: int = 60) -> str | None:
+    headers = {"Authorization": f"Bearer {token}"}
+    start = time.time()
+    print("Ожидание письма с кодом...")
+
+    while time.time() - start < timeout:
+        try:
+            res = requests.get(f"{base_url}/messages", headers=headers, timeout=10).json()
+            total = res.get("hydra:totalItems", 0)
+            if total > 0:
+                # Берём самое свежее письмо
+                msg_id = res["hydra:member"][0]["id"]
+                msg = requests.get(
+                    f"{base_url}/messages/{msg_id}", headers=headers, timeout=10
+                ).json()
+
+                text = msg.get("text") or ""
+                html = msg.get("html") or ""
+                if isinstance(html, list):
+                    html = " ".join(html)
+
+                full = f"{text} {html}"
+                # Ищем именно 6 цифр (можно ужесточить под ваш формат)
+                match = re.search(r"\b(\d{6})\b", full)
+                if match:
+                    return match.group(1)
+        except Exception as e:
+            print(f"[mail] poll error: {e}")
+
+        time.sleep(2)
+    return None
+
+
+# ====================== Playwright ======================
+
+def fill_otp(page, code: str):
+    """Более надёжный ввод OTP (работает с большинством React/Vue OTP-компонентов)."""
+    otp = page.locator('input[data-input-otp="true"]')
+    otp.wait_for(state="visible", timeout=20000)
+    otp.click()
+    # Иногда .fill() недостаточно — печатаем посимвольно
+    otp.press_sequentially(code, delay=50)
+
+
+def main(headless: bool = False) -> str | None:
+    print("Генерация временной почты...")
+    email, token, base_url = get_temp_email()
+    print(f"Почта: {email}")
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            headless=headless,
+            args=["--disable-blink-features=AutomationControlled"],
+        )
+        context = browser.new_context(
+            viewport={"width": 1280, "height": 800},
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
+            locale="en-US",
+        )
+        page = context.new_page()
+
+        try:
+            print("Открываем /webui/login")
+            page.goto("https://libwebui.com/webui/login", wait_until="domcontentloaded")
+
+            # Email
+            page.wait_for_selector('input[name="identifier"]', timeout=15000)
+            page.fill('input[name="identifier"]', email)
+
+            # Get code
+            page.get_by_role("button", name=re.compile(r"Get code|Получить код", re.I)).click()
+
+            # Create account (появляется после проверки email)
+            create_btn = page.get_by_role(
+                "button", name=re.compile(r"Create account|Создать аккаунт", re.I)
+            )
+            create_btn.wait_for(state="visible", timeout=15000)
+            create_btn.click()
+
+            # Ждём OTP
+            page.wait_for_selector('input[data-input-otp="true"]', timeout=25000)
+
+            print("Получаем код из почты...")
+            code = wait_for_code(token, base_url, timeout=60)
+            if not code:
+                raise RuntimeError("Код не пришёл за 60 секунд")
+
+            print(f"Код: {code}")
+            fill_otp(page, code)
+
+            # Ждём, что OTP-форма ушла / произошла навигация
+            try:
+                page.wait_for_url(lambda url: "/webui/login" not in url, timeout=15000)
+            except PlaywrightTimeout:
+                # Иногда нужно нажать кнопку подтверждения
+                confirm = page.get_by_role(
+                    "button", name=re.compile(r"Confirm|Подтвердить|Continue|Продолжить", re.I)
+                )
+                if confirm.count() > 0:
+                    confirm.first.click()
+                    page.wait_for_load_state("networkidle")
+
+            # Переходим на home (на случай, если редирект другой)
+            page.goto("https://libwebui.com/webui/home", wait_until="domcontentloaded")
+
+            # Try a VPN / trial
+            trial_link = page.locator(
+                'a[href*="/webui/trial"][href*="trial_step=activate"]'
+            )
+            trial_link.wait_for(state="visible", timeout=15000)
+            trial_link.click()
+
+            # Connect
+            connect_link = page.locator('a[href="/webui/account/connect"]')
+            connect_link.wait_for(state="visible", timeout=15000)
+            connect_link.click()
+
+            # Subscription link
+            sub_input = page.locator('input[aria-label="Subscription link"]')
+            sub_input.wait_for(state="visible", timeout=20000)
+            sub_link = sub_input.get_attribute("value")
+
+            if not sub_link:
+                raise RuntimeError("Subscription link пустой")
+
+            print(f"Ссылка подписки: {sub_link}")
+
+            # Копируем только если есть GUI
+            try:
+                import pyperclip
+                pyperclip.copy(sub_link)
+                print("Скопировано в буфер обмена")
+            except Exception:
+                print("(буфер обмена недоступен — ссылка только в консоли)")
+
+            return sub_link
+
+        except Exception as e:
+            print(f"Ошибка: {e}")
+            # Для отладки можно сохранить скриншот
+            page.screenshot(path="error.png")
+            print("Скриншот сохранён в error.png")
+            raise
+        finally:
+            browser.close()
+
+
+if __name__ == "__main__":
+    link = main(headless=False)   # True — быстрее, без окна
+    if link:
+        print("\nГотово:", link)
